@@ -175,12 +175,18 @@ namespace GpibMcp.Tests
         {
             public byte[] First = System.Text.Encoding.ASCII.GetBytes("#41000");
             public bool OpenFails;
+            /// <summary>The clear fails on the new link too; by default only the dead link's clear does.</summary>
+            public bool NewLinkClearFails;
             public readonly System.Collections.Generic.List<string> Calls = new System.Collections.Generic.List<string>();
             private int _at;
 
             public override void Open(string resource, int timeoutMs) { if (OpenFails && Calls.Contains("close")) throw new System.IO.IOException("no route"); }
             public override bool Close(string resource) { Calls.Add("close"); return true; }
-            public override void Clear(string resource, int timeoutMs) { Calls.Add("clear"); throw new System.TimeoutException("VI_ERROR_TMO"); }
+            public override void Clear(string resource, int timeoutMs)
+            {
+                Calls.Add("clear");
+                if (!Calls.Contains("close") || NewLinkClearFails) throw new System.TimeoutException("VI_ERROR_TMO");
+            }
 
             public override TransportReadResult Read(string resource, TransportReadRequest request)
             {
@@ -197,9 +203,12 @@ namespace GpibMcp.Tests
 
             string note = mgr.Clear("TCPIP0::192.168.1.145::inst0::INSTR", 2000);
 
-            Assert.Equal(new[] { "clear", "close" }, t.Calls);
+            // The clear asked for is sent again on the new link (#186).
+            Assert.Equal(new[] { "clear", "close", "clear" }, t.Calls);
             Assert.Contains("new one opened", note);
-            Assert.Contains(mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5), e => e.Text == "<new LAN link>");
+            Assert.Contains("device clear was sent on it", note);
+            Assert.Equal(new[] { "<device clear>", "<failed: VI_ERROR_TMO>", "<new LAN link>", "<device clear>" },
+                         mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5).Select(e => e.Text).ToArray());
             Assert.NotNull(mgr.LastError("TCPIP0::192.168.1.145::inst0::INSTR"));   // the failed clear is still on record
         }
 

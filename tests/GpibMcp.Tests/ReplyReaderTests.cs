@@ -49,6 +49,31 @@ namespace GpibMcp.Tests
         }
 
         [Fact]
+        public void TheFirstRead_CanBeSmall_AndTheRestUseTheChunkSize()
+        {
+            // #186: a Rigol DS1000Z wedged its LAN link on a 64 KB read it had no answer for, not on a 256-byte one.
+            string trace = Trace(343);
+            var sizes = new List<int>();
+            var buffer = new OutputBuffer(trace);
+            ReplyReader.ReadChunk read = (int count, out bool more) => { sizes.Add(count); return buffer.Read(count, out more); };
+
+            byte[] reply = ReplyReader.ReadToEnd(read, firstChunkBytes: ReplyReader.FirstChunkBytes);
+
+            Assert.Equal(trace, Encoding.ASCII.GetString(reply));
+            Assert.Equal(new[] { ReplyReader.FirstChunkBytes, ReplyReader.ChunkBytes }, sizes);
+        }
+
+        [Fact]
+        public void AShortReply_FitsTheSmallFirstRead()
+        {
+            var buffer = new OutputBuffer("RIGOL TECHNOLOGIES,DS1104Z,DS1ZA171509428,00.04.03.SP2\n");
+            byte[] reply = ReplyReader.ReadToEnd(buffer.Read, firstChunkBytes: ReplyReader.FirstChunkBytes);
+
+            Assert.StartsWith("RIGOL", Encoding.ASCII.GetString(reply));
+            Assert.Equal(1, buffer.Reads);
+        }
+
+        [Fact]
         public void AReplyLongerThanOneRead_IsReadWhole_InOrder()
         {
             // The E4406A's 343-point trace, about 5.5 KB, read 1 KB at a time - the size a single read stopped at.

@@ -152,13 +152,14 @@ namespace GpibMcp.Instruments
             // Unbounded text read: to END/EOI or the termination character, however many reads that takes.
             // One ReadString() stopped after a buffer (~1 KB) and left the rest on the instrument (#141); it
             // also decoded the text itself and threw on bytes >= 0x80. Raw bytes here; Core decodes Latin-1.
-            // (Binary block reads use the bounded raw path above with a large MaxBytes.)
+            // (Binary block reads use the bounded raw path above with a large MaxBytes.) The first read is small: a
+            // large one that the instrument can't answer wedged a Rigol DS1000Z's LAN link (#186).
             return new TransportReadResult(ReplyReader.ReadToEnd((int count, out bool more) =>
             {
                 byte[] data = session.RawIO.Read(count, out ReadStatus status);
                 more = status == ReadStatus.MaximumCountReached;
                 return data;
-            }), false);
+            }, firstChunkBytes: ReplyReader.FirstChunkBytes), false);
         }
 
         public int SerialPoll(string resource)

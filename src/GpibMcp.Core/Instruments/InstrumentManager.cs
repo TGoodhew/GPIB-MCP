@@ -238,8 +238,13 @@ namespace GpibMcp.Instruments
                 {
                     Log.Warn("device clear after a failed binary read on " + resource + " failed: " + ex.Message);
                     notes.Append(" The device clear sent to recover it failed.");
-                    if (ReopenLanLinkNoLock(resource, DrainMs))
-                        notes.Append(" Its LAN link was closed and a new one opened, so the next command doesn't wait on the old one.");
+                    bool cleared;
+                    string reopened = ReopenLanLinkNoLock(resource, DrainMs, out cleared);
+                    if (reopened != null)
+                    {
+                        notes.Append(" " + reopened);
+                        finished = cleared;
+                    }
                 }
             }
 
@@ -535,23 +540,28 @@ namespace GpibMcp.Instruments
                 {
                     // A LAN link the instrument has stopped serving times out even the clear; a new link works
                     // (#181), so that is the clear's fallback. The failure is still recorded, for visa_last_error.
+                    // The clear asked for is sent again on the new link.
                     var error = Fail(GpibOperation.Clear, resource, "<device clear>", ex);
-                    if (!ReopenLanLinkNoLock(resource, Timeout(timeoutMs))) throw error;
-                    return "The device clear failed (" + (error.VisaStatusName ?? ex.Message) + "), so the LAN link to " + resource +
-                           " was closed and a new one opened. An instrument whose link had stopped answering usually answers on " +
-                           "the new one, but a command sent on the old link may still be answered first.";
+                    bool cleared;
+                    string reopened = ReopenLanLinkNoLock(resource, Timeout(timeoutMs), out cleared);
+                    if (reopened == null) throw error;
+                    return "The device clear failed on the LAN link to " + resource + " (" + (error.VisaStatusName ?? ex.Message) + "). " + reopened;
                 }
             }
         }
 
         /// <summary>
         /// Closes a LAN (TCPIP) resource's session and opens a new one: a fresh VXI-11 link. A Rigol DS1000Z can stop
-        /// answering on one link, device clear included, while a new link to it works at once (#181). Returns false,
-        /// having changed nothing, for anything but a LAN resource, and false if the new link couldn't be opened.
+        /// answering on one link, device clear included, while a new link to it works at once (#181). The device clear
+        /// that failed is sent again on the new link: the DS1000Z can answer a command sent on the dead link late, and
+        /// that answer would otherwise be taken as the reply to the next command (#186). Returns
+        /// what was done, for the error or the tool's reply; null, having changed nothing, for anything but a LAN
+        /// resource, or if the new link couldn't be opened.
         /// </summary>
-        private bool ReopenLanLinkNoLock(string resource, int timeoutMs)
+        private string ReopenLanLinkNoLock(string resource, int timeoutMs, out bool cleared)
         {
-            if (!IsLan(resource)) return false;
+            cleared = false;
+            if (!IsLan(resource)) return null;
             try
             {
                 try { _transport.Close(resource); }
@@ -559,13 +569,35 @@ namespace GpibMcp.Instruments
                 _transport.Open(resource, timeoutMs);
                 _history.Record(resource, CommandDirection.Sent, "<new LAN link>");
                 Log.Info("Opened a new LAN link to " + resource + " after the old one stopped answering");
-                return true;
             }
             catch (Exception ex)
             {
                 Log.Warn("Could not open a new LAN link to " + resource + ": " + ex.Message);
-                return false;
+                return null;
             }
+
+            const string Reopened = "Its LAN link was closed and a new one opened, so the next command doesn't wait on the old one";
+            try
+            {
+                _history.Record(resource, CommandDirection.Sent, "<device clear>");
+                _transport.Clear(resource, timeoutMs);
+                cleared = true;
+                return Reopened + ", and a device clear was sent on it, so a late answer to a command sent on the old link " +
+                       "can't be taken as the reply to the next one.";
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("device clear on the new LAN link to " + resource + " failed: " + ex.Message);
+                _history.Record(resource, CommandDirection.Received, "<failed: " + FailureNote(Describe(ex), ex) + ">");
+                return Reopened + ", but the device clear sent on it failed, so a command sent on the old link may still be answered first.";
+            }
+        }
+
+        /// <summary>The backend's decoding of a failure, or Empty if it can't.</summary>
+        private GpibStatus Describe(Exception ex)
+        {
+            try { return _transport.DescribeError(ex); }
+            catch { return GpibStatus.Empty; }
         }
 
         /// <summary>A LAN resource: TCPIP, VXI-11 or HiSLIP.</summary>
@@ -766,9 +798,7 @@ namespace GpibMcp.Instruments
         /// <summary>Builds the enriched failure (decoding via the transport), records it, and returns it to throw.</summary>
         private GpibOperationException Fail(GpibOperation op, string resource, string command, Exception inner)
         {
-            GpibStatus status;
-            try { status = _transport.DescribeError(inner); }
-            catch { status = GpibStatus.Empty; }
+            GpibStatus status = Describe(inner);
             // The failure goes into the history after the command it ended, before the chain this error carries is
             // taken: otherwise a command that failed reads as one still waiting for its answer (#183).
             _history.Record(resource, CommandDirection.Received, "<failed: " + FailureNote(status, inner) + ">");

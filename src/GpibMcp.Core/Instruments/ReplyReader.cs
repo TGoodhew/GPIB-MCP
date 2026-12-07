@@ -14,6 +14,14 @@ namespace GpibMcp.Instruments
         /// <summary>Bytes asked for per read.</summary>
         public const int ChunkBytes = 64 * 1024;
 
+        /// <summary>
+        /// Bytes asked for by the first read of a text reply, the one that waits for the instrument to answer. A Rigol
+        /// DS1000Z sent a read of 1 KB or more for a query it has no answer to (an unknown command) holds that read
+        /// for the whole timeout, and its LAN link then stops answering anything; a read of 256 or 512 bytes fails at once
+        /// and leaves the link working (#186). Once a reply has started, the rest is read in <see cref="ChunkBytes"/>.
+        /// </summary>
+        public const int FirstChunkBytes = 256;
+
         /// <summary>Longest text reply kept; anything longer is an error (and its remainder is discarded).</summary>
         public const long MaxReplyBytes = 16L * 1024 * 1024;
 
@@ -27,16 +35,20 @@ namespace GpibMcp.Instruments
         /// <summary>
         /// Reads until the reply ends. A reply longer than <paramref name="maxBytes"/> throws
         /// <see cref="ReplyTooLongException"/> after its remainder has been read and discarded, so the
-        /// instrument is left with nothing pending.
+        /// instrument is left with nothing pending. <paramref name="firstChunkBytes"/>, when given, is the size
+        /// of the first read (see <see cref="FirstChunkBytes"/>); every later read asks for <paramref name="chunkBytes"/>.
         /// </summary>
-        public static byte[] ReadToEnd(ReadChunk read, long maxBytes = MaxReplyBytes, int chunkBytes = ChunkBytes)
+        public static byte[] ReadToEnd(ReadChunk read, long maxBytes = MaxReplyBytes, int chunkBytes = ChunkBytes,
+                                       int firstChunkBytes = 0)
         {
             using (var reply = new MemoryStream())
             {
                 bool more;
+                int ask = firstChunkBytes > 0 ? Math.Min(firstChunkBytes, chunkBytes) : chunkBytes;
                 do
                 {
-                    byte[] chunk = read(chunkBytes, out more) ?? Array.Empty<byte>();
+                    byte[] chunk = read(ask, out more) ?? Array.Empty<byte>();
+                    ask = chunkBytes;
                     reply.Write(chunk, 0, chunk.Length);
                     if (chunk.Length == 0) break;   // nothing arrived: never spin
 
