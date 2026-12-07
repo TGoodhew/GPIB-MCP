@@ -271,12 +271,15 @@ namespace GpibMcp.Instruments
                    (firstBytesHex.Length > 0 ? firstBytesHex : "(none)") + "; payload bytes read: " + bytesRead +
                    (bytesExpected.HasValue ? " of " + bytesExpected.Value + " expected" : "") + ".")
         {
+            Reason = why;
             Header = header;
             FirstBytesHex = firstBytesHex;
             BytesRead = bytesRead;
             BytesExpected = bytesExpected;
         }
 
+        /// <summary>Why the reply wasn't the block it should have been, e.g. "the instrument ended its message early".</summary>
+        public string Reason { get; }
         public string Header { get; }
         public string FirstBytesHex { get; }
         public long BytesRead { get; }

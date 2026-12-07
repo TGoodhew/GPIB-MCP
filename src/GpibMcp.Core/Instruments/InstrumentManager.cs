@@ -769,9 +769,34 @@ namespace GpibMcp.Instruments
             GpibStatus status;
             try { status = _transport.DescribeError(inner); }
             catch { status = GpibStatus.Empty; }
+            // The failure goes into the history after the command it ended, before the chain this error carries is
+            // taken: otherwise a command that failed reads as one still waiting for its answer (#183).
+            _history.Record(resource, CommandDirection.Received, "<failed: " + FailureNote(status, inner) + ">");
             var error = GpibOperationException.For(op, resource, command, inner, _history.Snapshot(resource), status);
             RecordError(error);
             return error;
+        }
+
+        /// <summary>Longest failure note in the command history; the full text stays in visa_last_error.</summary>
+        private const int MaxFailureNoteChars = 120;
+
+        /// <summary>
+        /// A failure, short enough for the command history: the decoded status name (VI_ERROR_TMO), the reason a
+        /// binary block was rejected, or else the first sentence of the error.
+        /// </summary>
+        internal static string FailureNote(GpibStatus status, Exception inner)
+        {
+            if (status.HasName) return status.Name;
+            for (Exception e = inner; e != null; e = e.InnerException)
+                if (e is BinaryBlockException block) return "binary block read: " + block.Reason;
+
+            string text = (inner?.Message ?? "unknown error").Trim();
+            int end = text.IndexOfAny(new[] { '\r', '\n' });
+            if (end >= 0) text = text.Substring(0, end);
+            int sentence = text.IndexOf(". ", StringComparison.Ordinal);
+            if (sentence > 0) text = text.Substring(0, sentence);
+            text = text.TrimEnd('.');
+            return text.Length <= MaxFailureNoteChars ? text : text.Substring(0, MaxFailureNoteChars - 3) + "...";
         }
 
         /// <summary>Bridges the backend-neutral capture loop to the transport's wire I/O.</summary>

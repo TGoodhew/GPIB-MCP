@@ -237,6 +237,65 @@ namespace GpibMcp.Tests
                          mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5).Select(e => e.Text).ToArray());
         }
 
+        /// <summary>Every write fails with <see cref="Error"/>, decoded to <see cref="Status"/>.</summary>
+        private sealed class FailingWriteTransport : FakeTransportBase
+        {
+            public System.Exception Error = new System.TimeoutException("Timeout expired before operation completed.");
+            public GpibStatus Status = new GpibStatus("VI_ERROR_TMO", "Timeout - the instrument did not respond in time.", unchecked((int)0xBFFF0015));
+
+            public override void Write(string resource, byte[] payload, int timeoutMs) => throw Error;
+            public override GpibStatus DescribeError(System.Exception ex) => ex == Error ? Status : GpibStatus.Empty;
+        }
+
+        [Fact]
+        public void AFailedCall_IsInTheCommandHistory_AndInTheChainItsErrorCarries()
+        {
+            // #183: a command that failed read as one still waiting for its answer.
+            var mgr = new InstrumentManager(new FailingWriteTransport());
+
+            var ex = Assert.Throws<GpibOperationException>(() => mgr.Query("TCPIP0::192.168.1.145::inst0::INSTR", "*IDN?", 2000));
+
+            var history = mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5);
+            Assert.Equal(new[] { "*IDN?\n", "<failed: VI_ERROR_TMO>" }, history.Select(e => e.Text).ToArray());
+            Assert.Equal(CommandDirection.Received, history.Last().Direction);
+            Assert.Equal("<failed: VI_ERROR_TMO>", ex.History.Last().Text);
+        }
+
+        [Fact]
+        public void AFailureWithNoStatusName_IsNotedByTheFirstSentenceOfItsMessage()
+        {
+            var mgr = new InstrumentManager(new FailingWriteTransport
+            {
+                Error = new System.IO.IOException("The bus is not responding. Check the cable and the adapter."),
+                Status = GpibStatus.Empty
+            });
+
+            Assert.Throws<GpibOperationException>(() => mgr.Write("GPIB0::7::INSTR", "*RST", 2000));
+
+            Assert.Equal("<failed: The bus is not responding>", mgr.RecentCommands("GPIB0::7::INSTR", 5).Last().Text);
+        }
+
+        [Fact]
+        public void AFailedBinaryRead_IsNotedByWhyTheBlockWasRejected()
+        {
+            var t = new BlockTransport { Output = System.Text.Encoding.ASCII.GetBytes("#41000").Concat(new byte[100]).ToArray() };
+            var mgr = new InstrumentManager(t);
+
+            Assert.Throws<GpibOperationException>(() => mgr.QueryBinary("GPIB0::7::INSTR", "DUMP?", 30000, BlockFormat.Ieee4882));
+
+            Assert.Equal("<failed: binary block read: the instrument ended its message early>",
+                         mgr.RecentCommands("GPIB0::7::INSTR", 5).Last().Text);
+        }
+
+        [Fact]
+        public void AFailureNote_IsCutShort_WithTheFullTextLeftToVisaLastError()
+        {
+            string note = InstrumentManager.FailureNote(GpibStatus.Empty, new System.Exception(new string('x', 300)));
+
+            Assert.Equal(120, note.Length);
+            Assert.EndsWith("...", note);
+        }
+
         [Fact]
         public void QueryBinary_WhoseRecoveryClearFailsOnALanLink_OpensANewLink()
         {
@@ -779,7 +838,7 @@ namespace GpibMcp.Tests
                 if (LocalThrows) throw new System.InvalidOperationException("bus error");
                 return "GPIB Go To Local (GTL)";
             }
-            public GpibStatus DescribeError(System.Exception ex) => GpibStatus.Empty;
+            public virtual GpibStatus DescribeError(System.Exception ex) => GpibStatus.Empty;
             public void Dispose() { }
         }
     }
