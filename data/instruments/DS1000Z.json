@@ -2,10 +2,14 @@
   "model": "DS1000Z",
   "manufacturer": "Rigol",
   "category": "Oscilloscope",
-  "description": "Rigol MSO1000Z/DS1000Z series digital oscilloscope (DS1054Z, DS1074Z/DS1104Z Plus, MSO1074Z/MSO1104Z). Controlled by SCPI commands over USB or LAN. Some subsystems (LA/digital, [:SOURce] signal source, decoder/trigger protocol options) apply only to MSO models or models with the corresponding option.",
+  "description": "Rigol MSO1000Z/DS1000Z series digital oscilloscope (DS1054Z, DS1074Z/DS1104Z and their Plus and -S versions, MSO1074Z/MSO1104Z). Controlled by SCPI commands over USB or LAN. Some subsystems (LA/digital, [:SOURce] signal source, decoder/trigger protocol options) apply only to MSO models or models with the corresponding option.",
   "source": "DS1000Z_Programming Guide_EN.pdf",
   "aliases": [
-    "DS1000Z"
+    "DS1000Z",
+    "DS1074Z",
+    "DS1104Z",
+    "DS1074Z-S",
+    "DS1104Z-S"
   ],
   "termination": {
     "write": "\n",
@@ -19,6 +23,16 @@
   "capture": {
     "method": "scpi_block",
     "dumpCommand": ":DISP:DATA?"
+  },
+  "supersedes": {
+    "aliases": [
+      [
+        "DS1000Z"
+      ]
+    ],
+    "description": [
+      "Rigol MSO1000Z/DS1000Z series digital oscilloscope (DS1054Z, DS1074Z/DS1104Z Plus, MSO1074Z/MSO1104Z). Controlled by SCPI commands over USB or LAN. Some subsystems (LA/digital, [:SOURce] signal source, decoder/trigger protocol options) apply only to MSO models or models with the corresponding option."
+    ]
   },
   "commands": [
     {

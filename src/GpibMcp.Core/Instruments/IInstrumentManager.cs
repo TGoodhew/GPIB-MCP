@@ -72,8 +72,11 @@ namespace GpibMcp.Instruments
         /// <summary>Reads a pending response using the given per-instrument read termination / bounded read.</summary>
         string Read(string resource, IoSpec io);
 
-        /// <summary>Sends an IEEE 488.2 device clear.</summary>
-        void Clear(string resource, int timeoutMs);
+        /// <summary>
+        /// Sends an IEEE 488.2 device clear. Returns null when it was sent, or what was done instead: a LAN resource
+        /// whose clear fails gets a new link (#181).
+        /// </summary>
+        string Clear(string resource, int timeoutMs);
 
         /// <summary>
         /// Returns the instrument to local control (its front panel works again), opening the session if

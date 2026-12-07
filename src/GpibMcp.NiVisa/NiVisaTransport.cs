@@ -73,18 +73,49 @@ namespace GpibMcp.Instruments
 
         public void Write(string resource, byte[] payload, int timeoutMs, bool sendEnd)
         {
-            var session = Session(resource, timeoutMs);
-            // EOI on the last byte: on for a normal/whole write, OFF for an intermediate stream chunk so a
-            // mid-message EOI doesn't make a plotter mis-parse a coordinate split across a chunk boundary (#77).
-            session.SendEndEnabled = sendEnd;
-            try { session.RawIO.Write(payload); }
-            finally { if (!sendEnd) session.SendEndEnabled = true; }   // leave the session in the default state
+            // A whole write may be sent again on a new connection; a chunk of a stream may not, since the
+            // instrument would get the rest of the stream without its start.
+            OnLiveSession(resource, timeoutMs, retry: sendEnd, call: session =>
+            {
+                // EOI on the last byte: on for a normal/whole write, OFF for an intermediate stream chunk so a
+                // mid-message EOI doesn't make a plotter mis-parse a coordinate split across a chunk boundary (#77).
+                session.SendEndEnabled = sendEnd;
+                try { session.RawIO.Write(payload); }
+                finally { if (!sendEnd) session.SendEndEnabled = true; }   // leave the session in the default state
+                return true;
+            });
         }
 
-        public TransportReadResult Read(string resource, TransportReadRequest request)
-        {
-            var session = Session(resource, request.TimeoutMs);
+        /// <summary>VI_ERROR_CONN_LOST: the session's network connection is gone.</summary>
+        private const int ConnectionLostCode = unchecked((int)0xBFFF00A6);
 
+        /// <summary>
+        /// Runs <paramref name="call"/> on the resource's session. A LAN instrument that was power-cycled leaves the
+        /// session cached here connected to nothing, and every call on it fails with VI_ERROR_CONN_LOST until it is
+        /// closed (#181). So that session is dropped, and the call made again on a new one when
+        /// <paramref name="retry"/> allows: nothing reached the instrument over the lost connection, so it still
+        /// sees the command once. Otherwise the error stands, and the next call opens a new session.
+        /// </summary>
+        private T OnLiveSession<T>(string resource, int timeoutMs, bool retry, Func<MessageBasedSession, T> call)
+        {
+            var session = Session(resource, timeoutMs);
+            try { return call(session); }
+            catch (NativeVisaException ex) when (ex.ErrorCode == ConnectionLostCode && session is TcpipSession)
+            {
+                Log.Warn("Connection to " + resource + " was lost (the instrument may have restarted); its session was closed" +
+                         (retry ? " and the call is being made on a new one." : "."));
+                Close(resource);
+                if (!retry) throw;
+                return call(Session(resource, timeoutMs));
+            }
+        }
+
+        public TransportReadResult Read(string resource, TransportReadRequest request) =>
+            // Not made again: the reply it was waiting for belonged to the lost connection.
+            OnLiveSession(resource, request.TimeoutMs, retry: false, call: session => Read(session, request));
+
+        private static TransportReadResult Read(MessageBasedSession session, TransportReadRequest request)
+        {
             if (request.TermChar.HasValue)
             {
                 session.TerminationCharacter = (byte)request.TermChar.Value;
@@ -124,8 +155,8 @@ namespace GpibMcp.Instruments
 
         public int SerialPoll(string resource)
         {
-            var session = Session(resource, InstrumentManager.DefaultTimeoutMs);
-            int stb = (int)session.ReadStatusByte();
+            int stb = OnLiveSession(resource, InstrumentManager.DefaultTimeoutMs, retry: true,
+                                    call: session => (int)session.ReadStatusByte());
             Log.Debug("VISA " + resource + " serial poll -> 0x" + stb.ToString("X2"));
             return stb;
         }
@@ -159,9 +190,8 @@ namespace GpibMcp.Instruments
 
         public void Clear(string resource, int timeoutMs)
         {
-            var session = Session(resource, timeoutMs);
             Log.Debug("VISA " + resource + " device clear");
-            session.Clear();
+            OnLiveSession(resource, timeoutMs, retry: true, call: session => { session.Clear(); return true; });
         }
 
         public string ReturnToLocal(string resource, int timeoutMs)
