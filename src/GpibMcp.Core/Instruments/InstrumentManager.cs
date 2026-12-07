@@ -61,6 +61,10 @@ namespace GpibMcp.Instruments
         public InstrumentManager(IGpibTransport transport)
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            // A session the backend replaced by itself (a LAN instrument that restarted) belongs in the chain of
+            // commands, where a failure that follows it is read.
+            if (transport is IReportsSessionChanges changes)
+                changes.SessionChanged += (resource, what) => _history.Record(resource, CommandDirection.Sent, "<" + what + ">");
         }
 
         /// <summary>What the active backend supports (discovery, serial poll, SRQ, native addressing, ...).</summary>

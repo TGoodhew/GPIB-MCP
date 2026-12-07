@@ -160,4 +160,14 @@ namespace GpibMcp.Instruments
         /// <summary>Opens a transient device handle at board/primary/secondary, writes, and reads the response.</summary>
         string NativeQuery(int board, byte primaryAddress, byte secondaryAddress, string command);
     }
+
+    /// <summary>
+    /// Optional capability for backends that replace a session on their own - NI-VISA, when a LAN instrument
+    /// restarts and its connection is lost (#181) - and say so, so the command history shows it.
+    /// </summary>
+    public interface IReportsSessionChanges
+    {
+        /// <summary>Raised with the resource and what happened to its session, e.g. "connection lost: new session".</summary>
+        event Action<string, string> SessionChanged;
+    }
 }

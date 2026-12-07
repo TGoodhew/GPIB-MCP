@@ -19,8 +19,10 @@ namespace GpibMcp.Instruments
     /// Methods are called by <see cref="InstrumentManager"/> under its single lock, so this type does
     /// not lock internally.
     /// </summary>
-    public sealed class NiVisaTransport : IGpibTransport, INativeGpib
+    public sealed class NiVisaTransport : IGpibTransport, INativeGpib, IReportsSessionChanges
     {
+        public event Action<string, string> SessionChanged;
+
         /// <summary>1:1 byte-to-char encoding (Latin-1) for lossless string/byte conversion.</summary>
         private static readonly Encoding Latin1 = Encoding.GetEncoding("ISO-8859-1");
 
@@ -105,8 +107,14 @@ namespace GpibMcp.Instruments
                 Log.Warn("Connection to " + resource + " was lost (the instrument may have restarted); its session was closed" +
                          (retry ? " and the call is being made on a new one." : "."));
                 Close(resource);
-                if (!retry) throw;
-                return call(Session(resource, timeoutMs));
+                if (!retry)
+                {
+                    SessionChanged?.Invoke(resource, "connection lost: session closed; the next call opens a new one");
+                    throw;
+                }
+                var fresh = Session(resource, timeoutMs);
+                SessionChanged?.Invoke(resource, "connection lost: new session, call made again");
+                return call(fresh);
             }
         }
 

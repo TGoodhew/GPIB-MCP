@@ -214,6 +214,29 @@ namespace GpibMcp.Tests
             Assert.Throws<GpibOperationException>(() => new InstrumentManager(unreachable).Clear("TCPIP0::192.168.1.145::inst0::INSTR", 2000));
         }
 
+        /// <summary>A backend that finds its LAN session dead on a write, and replaces it (#181).</summary>
+        private sealed class ReconnectingTransport : FakeTransportBase, IReportsSessionChanges
+        {
+            public event System.Action<string, string> SessionChanged;
+
+            public override void Write(string resource, byte[] payload, int timeoutMs) =>
+                SessionChanged?.Invoke(resource, "connection lost: new session, call made again");
+
+            public override TransportReadResult Read(string resource, TransportReadRequest request) =>
+                new TransportReadResult(System.Text.Encoding.ASCII.GetBytes("RIGOL\n"), false, true);
+        }
+
+        [Fact]
+        public void ASessionTheBackendReplaced_IsInTheCommandHistory()
+        {
+            var mgr = new InstrumentManager(new ReconnectingTransport());
+
+            mgr.Query("TCPIP0::192.168.1.145::inst0::INSTR", "*IDN?", 2000);
+
+            Assert.Equal(new[] { "*IDN?\n", "<connection lost: new session, call made again>", "RIGOL\n" },
+                         mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5).Select(e => e.Text).ToArray());
+        }
+
         [Fact]
         public void QueryBinary_WhoseRecoveryClearFailsOnALanLink_OpensANewLink()
         {
