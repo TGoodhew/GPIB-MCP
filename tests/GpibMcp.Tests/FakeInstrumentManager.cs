@@ -142,7 +142,7 @@ namespace GpibMcp.Tests
             return SrqResult;
         }
 
-        public void Clear(string resource, int timeoutMs) => Clears.Add(resource);
+        public string Clear(string resource, int timeoutMs) { Clears.Add(resource); return null; }
 
         /// <summary>Resources returned to local, in order (#140).</summary>
         public readonly List<string> Locals = new List<string>();

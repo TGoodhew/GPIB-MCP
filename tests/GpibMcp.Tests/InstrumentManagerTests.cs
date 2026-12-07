@@ -76,11 +76,14 @@ namespace GpibMcp.Tests
             public int MaxPerRead = 50;
             /// <summary>Never asserts END: once the output runs out, reads time out.</summary>
             public bool FallsSilent;
+            /// <summary>Reads made after the message ended (#181: on a Rigol DS1000Z one stops the LAN link answering).</summary>
+            public int ReadsAfterEnd;
             public readonly System.Collections.Generic.List<TransportReadRequest> Requests = new System.Collections.Generic.List<TransportReadRequest>();
 
             public override TransportReadResult Read(string resource, TransportReadRequest request)
             {
                 Requests.Add(request);
+                if (!FallsSilent && Output.Length > 0 && At >= Output.Length) ReadsAfterEnd++;
                 int n = (int)System.Math.Min(System.Math.Min(request.MaxBytes, MaxPerRead), Output.Length - At);
                 var chunk = new byte[n];
                 System.Array.Copy(Output, At, chunk, 0, n);
@@ -133,6 +136,119 @@ namespace GpibMcp.Tests
 
             Assert.Contains("doesn't start with an IEEE 488.2 block header", ex.Message);
             Assert.Equal(t.Output.Length, t.At);   // drained: the next command doesn't meet these bytes
+        }
+
+        [Fact]
+        public void QueryBinary_ARigolScreenImage_WithStrayBytesAfterIt_IsReturned_AndNothingIsReadAfterEnd()
+        {
+            // #181: a DS1104Z sends "0;" and END after a :DISP:DATA? image whose declared length is right. A read
+            // after that END timed out and left the scope's LAN link answering nothing, device clear included.
+            byte[] image = System.Linq.Enumerable.Range(0, 1000).Select(i => (byte)i).ToArray();
+            var t = new BlockTransport { Output = System.Text.Encoding.ASCII.GetBytes("#9000001000").Concat(image).Concat(System.Text.Encoding.ASCII.GetBytes("0;")).ToArray() };
+            var mgr = new InstrumentManager(t);
+
+            BinaryBlockResult block = mgr.QueryBinary("TCPIP0::192.168.1.145::inst0::INSTR", ":DISP:DATA?", 30000, BlockFormat.Ieee4882);
+
+            Assert.Equal(image, block.Payload);
+            Assert.Equal(0, t.ReadsAfterEnd);
+            Assert.Contains(mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5),
+                            e => e.Text == "<1000-byte binary block #9000001000, then 2 stray bytes (30 3B) discarded>");
+        }
+
+        [Fact]
+        public void QueryBinary_AFailedReplyThatEnded_IsntReadAgain()
+        {
+            // Too short for its header, but ended: there is nothing to drain, and a read could only time out.
+            var t = new BlockTransport { Output = System.Text.Encoding.ASCII.GetBytes("#41000").Concat(new byte[100]).ToArray() };
+            var mgr = new InstrumentManager(t);
+
+            var ex = Assert.Throws<GpibOperationException>(() => mgr.QueryBinary("TCPIP0::192.168.1.145::inst0::INSTR", ":DISP:DATA?", 30000,
+                BlockFormat.Ieee4882, new BinaryReadOptions { DeviceClearSafe = true }));
+
+            Assert.Contains("ended its message early", ex.Message);
+            Assert.Equal(0, t.ReadsAfterEnd);
+            Assert.Equal(0, t.ClearCount);
+        }
+
+        /// <summary>A LAN link that has stopped answering: every read times out, and so does the device clear.</summary>
+        private sealed class WedgedLinkTransport : FakeTransportBase
+        {
+            public byte[] First = System.Text.Encoding.ASCII.GetBytes("#41000");
+            public bool OpenFails;
+            public readonly System.Collections.Generic.List<string> Calls = new System.Collections.Generic.List<string>();
+            private int _at;
+
+            public override void Open(string resource, int timeoutMs) { if (OpenFails && Calls.Contains("close")) throw new System.IO.IOException("no route"); }
+            public override bool Close(string resource) { Calls.Add("close"); return true; }
+            public override void Clear(string resource, int timeoutMs) { Calls.Add("clear"); throw new System.TimeoutException("VI_ERROR_TMO"); }
+
+            public override TransportReadResult Read(string resource, TransportReadRequest request)
+            {
+                if (_at >= First.Length) return new TransportReadResult(System.Array.Empty<byte>(), true, false);
+                return new TransportReadResult(new[] { First[_at++] }, false, false);
+            }
+        }
+
+        [Fact]
+        public void Clear_ThatFailsOnALanLink_OpensANewLink_AndSaysSo()
+        {
+            var t = new WedgedLinkTransport();
+            var mgr = new InstrumentManager(t);
+
+            string note = mgr.Clear("TCPIP0::192.168.1.145::inst0::INSTR", 2000);
+
+            Assert.Equal(new[] { "clear", "close" }, t.Calls);
+            Assert.Contains("new one opened", note);
+            Assert.Contains(mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5), e => e.Text == "<new LAN link>");
+            Assert.NotNull(mgr.LastError("TCPIP0::192.168.1.145::inst0::INSTR"));   // the failed clear is still on record
+        }
+
+        [Fact]
+        public void Clear_ThatFails_OnGpib_OrWhenNoNewLinkOpens_IsStillAnError()
+        {
+            var gpib = new WedgedLinkTransport();
+            Assert.Throws<GpibOperationException>(() => new InstrumentManager(gpib).Clear("GPIB0::7::INSTR", 2000));
+            Assert.DoesNotContain("close", gpib.Calls);
+
+            var unreachable = new WedgedLinkTransport { OpenFails = true };
+            Assert.Throws<GpibOperationException>(() => new InstrumentManager(unreachable).Clear("TCPIP0::192.168.1.145::inst0::INSTR", 2000));
+        }
+
+        /// <summary>A backend that finds its LAN session dead on a write, and replaces it (#181).</summary>
+        private sealed class ReconnectingTransport : FakeTransportBase, IReportsSessionChanges
+        {
+            public event System.Action<string, string> SessionChanged;
+
+            public override void Write(string resource, byte[] payload, int timeoutMs) =>
+                SessionChanged?.Invoke(resource, "connection lost: new session, call made again");
+
+            public override TransportReadResult Read(string resource, TransportReadRequest request) =>
+                new TransportReadResult(System.Text.Encoding.ASCII.GetBytes("RIGOL\n"), false, true);
+        }
+
+        [Fact]
+        public void ASessionTheBackendReplaced_IsInTheCommandHistory()
+        {
+            var mgr = new InstrumentManager(new ReconnectingTransport());
+
+            mgr.Query("TCPIP0::192.168.1.145::inst0::INSTR", "*IDN?", 2000);
+
+            Assert.Equal(new[] { "*IDN?\n", "<connection lost: new session, call made again>", "RIGOL\n" },
+                         mgr.RecentCommands("TCPIP0::192.168.1.145::inst0::INSTR", 5).Select(e => e.Text).ToArray());
+        }
+
+        [Fact]
+        public void QueryBinary_WhoseRecoveryClearFailsOnALanLink_OpensANewLink()
+        {
+            var t = new WedgedLinkTransport();
+            var mgr = new InstrumentManager(t);
+
+            var ex = Assert.Throws<GpibOperationException>(() => mgr.QueryBinary("TCPIP0::192.168.1.145::inst0::INSTR", ":DISP:DATA?", 1000,
+                BlockFormat.Ieee4882, new BinaryReadOptions { DeviceClearSafe = true, TotalMs = 1000 }));
+
+            Assert.Contains("device clear sent to recover it failed", ex.Message);
+            Assert.Contains("new one opened", ex.Message);
+            Assert.Contains("close", t.Calls);
         }
 
         private static readonly IdentitySpec ScpiErrors = new IdentitySpec { ErrorQuery = ":SYST:ERR? STR" };
@@ -644,8 +760,8 @@ namespace GpibMcp.Tests
             public TransportCapabilities Capabilities { get; } =
                 new TransportCapabilities("Bare", true, true, true, true, true, false);
             public System.Collections.Generic.IList<string> ListResources(string filter) => new System.Collections.Generic.List<string>();
-            public void Open(string resource, int timeoutMs) { }
-            public bool Close(string resource) => true;
+            public virtual void Open(string resource, int timeoutMs) { }
+            public virtual bool Close(string resource) => true;
             public System.Collections.Generic.IList<string> ListOpen() => new System.Collections.Generic.List<string>();
             public virtual void Write(string resource, byte[] payload, int timeoutMs) { }
             public virtual void Write(string resource, byte[] payload, int timeoutMs, bool sendEnd) =>
@@ -656,7 +772,7 @@ namespace GpibMcp.Tests
             public bool WaitForSrq(string resource, int timeoutMs, out long elapsedMs) { elapsedMs = 0; return false; }
             public int ClearCount, LocalCount;
             public bool LocalThrows;
-            public void Clear(string resource, int timeoutMs) => ClearCount++;
+            public virtual void Clear(string resource, int timeoutMs) => ClearCount++;
             public string ReturnToLocal(string resource, int timeoutMs)
             {
                 LocalCount++;

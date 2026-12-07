@@ -276,14 +276,14 @@ namespace GpibMcp.Tools
                 "Send an IEEE 488.2 device clear to reset the instrument's I/O state (clears the GPIB " +
                 "input/output buffers). CAUTION: on some instruments - notably HP 8560-series spectrum " +
                 "analyzers - a device clear ALSO executes a full instrument PRESET, wiping the current " +
-                "settings (center freq, span, ref level). Don't device-clear those unless you intend to reset them.",
+                "settings (center freq, span, ref level). Don't device-clear those unless you intend to reset them. " +
+                "On a LAN (TCPIP) instrument whose clear fails, the server closes its link and opens a new one, and says so.",
                 Schema(
                     Required("resource", "string", "VISA resource string.")),
                 args =>
                 {
                     string resource = ReqStr(args, "resource");
-                    visa.Clear(resource, InstrumentManager.DefaultTimeoutMs);
-                    return "OK (device cleared)";
+                    return visa.Clear(resource, InstrumentManager.DefaultTimeoutMs) ?? "OK (device cleared)";
                 }));
 
             // ---- VISA: session management ---------------------------------------

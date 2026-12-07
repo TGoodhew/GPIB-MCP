@@ -55,11 +55,12 @@ namespace GpibMcp.Instruments
     /// <summary>A binary reply: the payload, and the header that framed it.</summary>
     public sealed class BinaryBlockResult
     {
-        public BinaryBlockResult(byte[] payload, string header, long? declaredLength)
+        public BinaryBlockResult(byte[] payload, string header, long? declaredLength, byte[] strayBytes = null)
         {
             Payload = payload;
             Header = header;
             DeclaredLength = declaredLength;
+            StrayBytes = strayBytes ?? Array.Empty<byte>();
         }
 
         /// <summary>The bytes, without the header or the trailing terminator.</summary>
@@ -70,6 +71,13 @@ namespace GpibMcp.Instruments
 
         /// <summary>The length the header declared; null for "#0" or raw.</summary>
         public long? DeclaredLength { get; }
+
+        /// <summary>
+        /// Bytes other than the terminator that the instrument sent after the declared length before ending its
+        /// message, and that were discarded: a Rigol DS1000Z sends "0;" or ";0" after its screen image (#181). Empty
+        /// for a block that ended as it should.
+        /// </summary>
+        public byte[] StrayBytes { get; }
     }
 
     /// <summary>
@@ -94,8 +102,11 @@ namespace GpibMcp.Instruments
         /// <summary>Longest reply name skipped before the '#': well past ":DISPLAY:DATA" in long form.</summary>
         private const int MaxReplyName = 64;
 
-        /// <summary>Most bytes accepted after a definite-length block: its terminator, CR LF at most.</summary>
-        private const int MaxTerminatorBytes = 2;
+        /// <summary>
+        /// Most bytes accepted after a definite-length block before its message ends: the terminator, and a few
+        /// stray bytes some instruments add before it (#181). More than this means the declared length was wrong.
+        /// </summary>
+        public const int MaxTrailingBytes = 16;
 
         /// <summary>
         /// Reads one binary reply through <paramref name="read"/> (see <see cref="ReplyReader.ReadChunk"/>).
@@ -177,20 +188,25 @@ namespace GpibMcp.Instruments
                 got += chunk.Length;
             }
 
-            // The terminator after the block (LF, or CR LF, usually with END), so nothing is left for the next
-            // command. Anything else means the declared length was wrong: reported, and the caller drains the
-            // rest. A timeout here is accepted: the whole declared payload has arrived.
-            int after = 0;
+            // What follows the block, up to the end of the message, so nothing is left for the next command:
+            // its terminator (LF, or CR LF, usually with END), and on some instruments a few stray bytes before
+            // it. A Rigol DS1000Z sends "0;" or ";0\n" after a :DISP:DATA? image whose length is right (#181),
+            // so a short run that ends the message is discarded and the payload kept. A longer one means the
+            // declared length was wrong: reported, and the caller drains the rest. Nothing is read once the
+            // message has ended: that read could only time out, and on the DS1000Z it left the LAN link answering
+            // nothing. A timeout here is accepted: the whole declared payload has arrived.
+            var after = new MemoryStream();
             while (more)
             {
-                byte[] tail = read(MaxTerminatorBytes + 1 - after, out more) ?? Array.Empty<byte>();
+                byte[] tail = read((int)(MaxTrailingBytes + 1 - after.Length), out more) ?? Array.Empty<byte>();
                 if (tail.Length == 0) break;
-                if (tail.Any(x => x != (byte)'\r' && x != (byte)'\n') || (after += tail.Length) > MaxTerminatorBytes)
-                    throw Malformed("more data followed the " + length + " bytes the header declared (" + Hex(tail.Take(16).ToArray()) +
-                                    "), so the declared length is wrong", seen, got, length, payload);
+                after.Write(tail, 0, tail.Length);
+                if (after.Length > MaxTrailingBytes)
+                    throw Malformed("more than " + MaxTrailingBytes + " bytes followed the " + length + " bytes the header declared (" +
+                                    Hex(after.ToArray().Take(16).ToArray()) + "), so the declared length is wrong", seen, got, length, payload);
             }
 
-            return new BinaryBlockResult(payload, header, length);
+            return new BinaryBlockResult(payload, header, length, WithoutTerminator(after.ToArray()));
         }
 
         private const string NotABlock = "the reply doesn't start with an IEEE 488.2 block header '#'";
@@ -214,6 +230,14 @@ namespace GpibMcp.Instruments
                 if (!IsWhitespace(b)) return b;
                 if (skipped >= MaxLeadingWhitespace) throw Malformed("no '#' block header", seen, 0, null);
             }
+        }
+
+        /// <summary>What followed a block, less its terminator: the CR and LF at the end.</summary>
+        private static byte[] WithoutTerminator(byte[] after)
+        {
+            int end = after.Length;
+            while (end > 0 && (after[end - 1] == (byte)'\n' || after[end - 1] == (byte)'\r')) end--;
+            return after.Take(end).ToArray();
         }
 
         private static bool IsWhitespace(byte b) => b == (byte)' ' || b == (byte)'\t' || b == (byte)'\r' || b == (byte)'\n';

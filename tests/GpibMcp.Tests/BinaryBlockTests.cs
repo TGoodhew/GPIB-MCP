@@ -27,8 +27,12 @@ namespace GpibMcp.Tests
             public Instrument(byte[] output) { _out = output; }
             public int Left => _out.Length - _at;
 
+            /// <summary>A read after the message ended (#181: on a Rigol DS1000Z it stops the LAN link answering).</summary>
+            public bool ReadAfterEnd;
+
             public byte[] Read(int count, out bool more)
             {
+                if (!FallsSilent && Left == 0) ReadAfterEnd = true;
                 int n = Math.Min(Math.Min(count, MaxPerRead), Left);
                 byte[] chunk = _out.Skip(_at).Take(n).ToArray();
                 _at += n;
@@ -195,13 +199,46 @@ namespace GpibMcp.Tests
         [Fact]
         public void DataAfterTheDeclaredLength_IsReported_NotSilentlyDiscarded()
         {
-            // The header understates the length: what follows isn't a terminator.
-            var instrument = new Instrument(Concat(Bytes(Header(2, Gif.Length)), Gif, Bytes("XYZ\n")));
+            // The header understates the length: more follows than a terminator and a few stray bytes.
+            var instrument = new Instrument(Concat(Bytes(Header(2, Gif.Length)), Gif, Bytes(new string('X', BinaryBlock.MaxTrailingBytes + 1) + "\n")));
 
             var ex = Assert.Throws<BinaryBlockException>(() => BinaryBlock.Read(instrument.Read, BlockFormat.Ieee4882));
 
             Assert.Contains("declared length is wrong", ex.Message);
             Assert.Contains("58", ex.Message);   // 'X'
+        }
+
+        [Theory]
+        [InlineData("0;", "30 3B")]      // #181: a DS1104Z read in small pieces, as the server reads: END, no LF
+        [InlineData(";0\n", "3B 30")]    // the same scope read in one go
+        [InlineData("\r\n", "")]
+        [InlineData("", "")]
+        public void AFewStrayBytesThatEndTheMessage_AreDiscarded_AndThePayloadKept(string tail, string strayHex)
+        {
+            var instrument = new Instrument(Concat(Bytes(Header(9, Gif.Length)), Gif, Bytes(tail)));
+
+            BinaryBlockResult block = instrument.ReadBlock(BlockFormat.Ieee4882);
+
+            Assert.Equal(Gif, block.Payload);
+            Assert.Equal(strayHex, BinaryBlock.Hex(block.StrayBytes));
+            Assert.Equal(0, instrument.Left);
+            Assert.False(instrument.ReadAfterEnd, "read after the message ended");
+        }
+
+        [Fact]
+        public void TheRigolScreenImage_IsReturnedWhole()
+        {
+            // The reply a DS1104Z (firmware 00.04.03.SP2) sent: an 800x480 BMP24, declared length right, then "0;".
+            byte[] bmp = new byte[1152054];
+            Bytes("BM").CopyTo(bmp, 0);
+            BitConverter.GetBytes(bmp.Length).CopyTo(bmp, 2);
+            var instrument = new Instrument(Concat(Bytes("#9001152054"), bmp, Bytes("0;"))) { MaxPerRead = 64 * 1024 };
+
+            BinaryBlockResult block = instrument.ReadBlock(BlockFormat.Ieee4882);
+
+            Assert.Equal(bmp.Length, block.Payload.Length);
+            Assert.Equal("#9001152054", block.Header);
+            Assert.False(instrument.ReadAfterEnd);
         }
 
         [Theory]

@@ -109,6 +109,30 @@ namespace GpibMcp.Tests
         }
 
         [Theory]
+        [InlineData("DS1104Z")]
+        [InlineData("DS1074Z")]
+        [InlineData("DS1104Z-S")]
+        public void ARigolDs1000zThatIsntAPlus_FindsTheDs1000zProfile_EvenFromAnOlderUserCopy(string model)
+        {
+            // #181: the DS1104Z's *IDN? says "DS1104Z", which had no definition, so its screen couldn't be captured
+            // by name. A user copy seeded from an older build, with only the "DS1000Z" alias, must not hide it.
+            JObject earlier = JObject.Parse(File.ReadAllText(Path.Combine(DataDir(), "DS1000Z.json")));
+            earlier.Remove("supersedes");
+            earlier["aliases"] = new JArray("DS1000Z");
+            string user = Path.Combine(Path.GetTempPath(), "gpibmcp-aliases-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(user);
+            try
+            {
+                File.WriteAllText(Path.Combine(user, "DS1000Z.json"), earlier.ToString());
+                var db = InstrumentDatabase.Load(new[] { DataDir(), user });
+                Assert.True(db.TryGet(model, out var def), model + " not found");
+                Assert.Equal("DS1000Z", def.Model);
+                Assert.Equal(":DISP:DATA?", def.Capture.DumpCommand);
+            }
+            finally { Directory.Delete(user, true); }
+        }
+
+        [Theory]
         [InlineData("8563E.json")]
         [InlineData("8560E.json")]
         public void UnchangedUserCopyFromAnyEarlierBuild_GetsTheFixedStatusModel(string file)

@@ -61,6 +61,10 @@ namespace GpibMcp.Instruments
         public InstrumentManager(IGpibTransport transport)
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            // A session the backend replaced by itself (a LAN instrument that restarted) belongs in the chain of
+            // commands, where a failure that follows it is read.
+            if (transport is IReportsSessionChanges changes)
+                changes.SessionChanged += (resource, what) => _history.Record(resource, CommandDirection.Sent, "<" + what + ">");
         }
 
         /// <summary>What the active backend supports (discovery, serial poll, SRQ, native addressing, ...).</summary>
@@ -170,12 +174,20 @@ namespace GpibMcp.Instruments
                                 ? " The instrument sent nothing within " + firstReplyMs + " ms, which usually means it rejected the command."
                                 : "";
                         long left = readMs - clock.ElapsedMilliseconds;
-                        throw new IOException(ex.Message + why + RecoverNoLock(resource, options, timedOut, !anyReply, anyReply && !ended, left,
+                        throw new IOException(ex.Message + why + RecoverNoLock(resource, options, timedOut, !anyReply, ended, left,
                                                                                () => clock.ElapsedMilliseconds >= options.TotalMs), ex);
                     }
 
+                    string stray = "";
+                    if (result.StrayBytes.Length > 0)
+                    {
+                        stray = ", then " + result.StrayBytes.Length + " stray byte" + (result.StrayBytes.Length == 1 ? "" : "s") +
+                                " (" + BinaryBlock.Hex(result.StrayBytes) + ") discarded";
+                        Log.Debug("VISA " + resource + " sent " + result.StrayBytes.Length + " bytes after its " + result.Header +
+                                  " block before ending the message: " + BinaryBlock.Hex(result.StrayBytes));
+                    }
                     _history.Record(resource, CommandDirection.Received,
-                        "<" + result.Payload.Length + "-byte binary " + (result.Header != null ? "block " + result.Header : "reply") + ">");
+                        "<" + result.Payload.Length + "-byte binary " + (result.Header != null ? "block " + result.Header : "reply") + stray + ">");
                     return result;
                 }
                 catch (Exception ex) when (!(ex is GpibOperationException))
@@ -189,18 +201,21 @@ namespace GpibMcp.Instruments
         /// Leaves the instrument ready for its next command after a failed binary read, and says what it made of
         /// this one: discards the rest of the reply, device-clears a model that allows it, and reads its error
         /// queue, stopping when <paramref name="outOfTime"/> says the call's limit has run out. Returns text for the error.
-        /// <paramref name="midReply"/> says a reply started and hasn't been seen to end, so silence doesn't finish it.
+        /// <paramref name="ended"/> says the last read ended the instrument's message (END/EOI).
         /// </summary>
-        private string RecoverNoLock(string resource, BinaryReadOptions options, bool timedOut, bool noReply, bool midReply,
+        private string RecoverNoLock(string resource, BinaryReadOptions options, bool timedOut, bool noReply, bool ended,
                                      long msLeft, Func<bool> outOfTime)
         {
             var notes = new StringBuilder();
             bool clearable = options.DeviceClearSafe && _transport.Capabilities.DeviceClear;
+            bool midReply = !noReply && !ended;   // started and not seen to end, so silence doesn't finish it
 
-            // Timed out with a clear available: there is nothing to wait for. Otherwise read what's left - all of
-            // it if there is no clear to fall back on, because a remainder would meet the next command.
-            bool finished = false;
-            if (!timedOut || !clearable)
+            // A reply that ended has nothing left to discard, and a read now could only time out: on a Rigol
+            // DS1000Z that read left its LAN link answering nothing, not even a device clear (#181). Timed out with
+            // a clear available: there is nothing to wait for. Otherwise read what's left - all of it if there is
+            // no clear to fall back on, because a remainder would meet the next command.
+            bool finished = ended;
+            if (!finished && (!timedOut || !clearable))
             {
                 long discarded;
                 byte[] preview;
@@ -223,6 +238,8 @@ namespace GpibMcp.Instruments
                 {
                     Log.Warn("device clear after a failed binary read on " + resource + " failed: " + ex.Message);
                     notes.Append(" The device clear sent to recover it failed.");
+                    if (ReopenLanLinkNoLock(resource, DrainMs))
+                        notes.Append(" Its LAN link was closed and a new one opened, so the next command doesn't wait on the old one.");
                 }
             }
 
@@ -502,7 +519,7 @@ namespace GpibMcp.Instruments
             return Latin1.GetString(_transport.Read(resource, req).Data);
         }
 
-        public void Clear(string resource, int timeoutMs)
+        public string Clear(string resource, int timeoutMs)
         {
             lock (_gate)
             {
@@ -512,13 +529,48 @@ namespace GpibMcp.Instruments
                     Log.Debug("VISA " + resource + " device clear");
                     _history.Record(resource, CommandDirection.Sent, "<device clear>");
                     _transport.Clear(resource, Timeout(timeoutMs));
+                    return null;
                 }
                 catch (Exception ex) when (!(ex is GpibOperationException))
                 {
-                    throw Fail(GpibOperation.Clear, resource, "<device clear>", ex);
+                    // A LAN link the instrument has stopped serving times out even the clear; a new link works
+                    // (#181), so that is the clear's fallback. The failure is still recorded, for visa_last_error.
+                    var error = Fail(GpibOperation.Clear, resource, "<device clear>", ex);
+                    if (!ReopenLanLinkNoLock(resource, Timeout(timeoutMs))) throw error;
+                    return "The device clear failed (" + (error.VisaStatusName ?? ex.Message) + "), so the LAN link to " + resource +
+                           " was closed and a new one opened. An instrument whose link had stopped answering usually answers on " +
+                           "the new one, but a command sent on the old link may still be answered first.";
                 }
             }
         }
+
+        /// <summary>
+        /// Closes a LAN (TCPIP) resource's session and opens a new one: a fresh VXI-11 link. A Rigol DS1000Z can stop
+        /// answering on one link, device clear included, while a new link to it works at once (#181). Returns false,
+        /// having changed nothing, for anything but a LAN resource, and false if the new link couldn't be opened.
+        /// </summary>
+        private bool ReopenLanLinkNoLock(string resource, int timeoutMs)
+        {
+            if (!IsLan(resource)) return false;
+            try
+            {
+                try { _transport.Close(resource); }
+                catch (Exception ex) { Log.Debug("closing the LAN link to " + resource + " failed: " + ex.Message); }
+                _transport.Open(resource, timeoutMs);
+                _history.Record(resource, CommandDirection.Sent, "<new LAN link>");
+                Log.Info("Opened a new LAN link to " + resource + " after the old one stopped answering");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Could not open a new LAN link to " + resource + ": " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>A LAN resource: TCPIP, VXI-11 or HiSLIP.</summary>
+        internal static bool IsLan(string resource) =>
+            resource != null && resource.TrimStart().StartsWith("TCPIP", StringComparison.OrdinalIgnoreCase);
 
         public string ReturnToLocal(string resource, int timeoutMs)
         {
