@@ -498,6 +498,8 @@ Timeout: the instrument did not respond…`, `VI_ERROR_NLISTENERS — nothing ac
 address…`), and appends the **recent command chain** sent to that instrument so the cause is
 visible. The server keeps a bounded per-resource history (default 20 entries, override with the
 `GPIB_MCP_HISTORY_DEPTH` environment variable); fetch it any time with `visa_command_history`.
+A call that failed is marked there with its outcome, e.g. `<failed: VI_ERROR_TMO>`, so it doesn't read
+as one still waiting for its answer.
 
 That friendly summary is the first-level response. When you want the **exact** error — the raw
 numeric VISA status code (hex + decimal), the decoded name, the underlying driver exception text,
